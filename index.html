@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Family chore chart</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#1b1f3b">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://script.google.com https://script.googleusercontent.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com; form-action 'none'; base-uri 'none'">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="note" role="status"><div class="wrap"><p>Opening the family chart…</p></div></div>
+<header id="band"><div class="wrap"><h1>Family chore chart</h1></div></header>
+<main class="wrap" id="main"></main>
+<footer id="foot" hidden><p>Signed in as <b id="who"></b>. <button class="quiet" id="out" type="button">Sign out</button></p></footer>
+<nav hidden aria-label="Pages"><div><a href="#chores">Chores</a><a href="#week">Week</a><a href="#calendar">Calendar</a><a href="#prizes">Prizes</a><a href="#sweeps">Sweeps</a><a href="#payday">Payday</a><a href="#setup">Setup</a></div></nav>
+<div id="pop" role="dialog" aria-modal="true" aria-labelledby="pop-h" hidden><div></div></div>
+<div id="toast" role="status" hidden><span></span><button type="button">Undo</button></div>
+<script type="module" src="main.js"></script>
+</body>
+</html>

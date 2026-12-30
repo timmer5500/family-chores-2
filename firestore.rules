@@ -1,0 +1,164 @@
+rules_version = '2';
+// Who may do what. Put your family's logins in the two lists below, then paste the whole
+// file into Firebase: Firestore Database > Rules > Publish. Keep the filled-in copy out of
+// this public repository.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function login() { return request.auth == null ? '' : request.auth.token.get('email', '').lower(); }
+    function parent() { return login() in ['dad@example.com', 'mom@example.com']; }
+    function kid() { return {'kid1@example.com': 'k0', 'kid2@example.com': 'k1', 'kid3@example.com': 'k2'}.get(login(), ''); }
+    function family() { return parent() || kid() != ''; }
+
+    // Each person can open only their own role. The site uses this to know who signed in.
+    match /roles/{role} {
+      allow get: if (role == 'parent' && parent()) || role == kid();
+    }
+    match /config/{id} { allow read: if family(); allow write: if parent(); }
+    match /events/{id} { allow read: if family(); allow write: if parent(); }
+    match /payouts/{id} { allow read: if family(); allow write: if parent(); }
+
+    match /weeks/{week} {
+      // A kid's own ticks: 0 open, 1 done, 3 mulligan. Excusing and approving are for parents.
+      function ownTicks() { return request.resource.data.get('ticks', {}).get(kid(), {}).values().hasOnly([0, 1, 3]); }
+      allow read: if family();
+      allow write: if parent();
+      allow create: if kid() != ''
+        && week.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.keys().hasOnly(['cfg', 'ticks'])
+        && request.resource.data.cfg == get(/databases/$(database)/documents/config/main).data
+        && request.resource.data.ticks.keys().hasOnly([kid()])
+        && ownTicks();
+      allow update: if kid() != ''
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ticks', 'asked'])
+        && request.resource.data.get('ticks', {}).diff(resource.data.get('ticks', {})).affectedKeys().hasOnly([kid()])
+        && request.resource.data.get('asked', {}).diff(resource.data.get('asked', {})).affectedKeys().hasOnly([kid()])
+        && request.resource.data.get('asked', {}).get(kid(), 0) >= -1
+        && resource.data.get('approved', {}).get(kid(), null) == null
+        && ownTicks();
+    }
+
+    // One spin for each full week a parent approved. The time comes from Firebase and decides the
+    // prize, so nobody can pick one, and a saved spin can't be changed or repeated by a kid.
+    match /spins/{id} {
+      function wheel() { return get(/databases/$(database)/documents/config/wheel).data; }
+      function new() { return request.resource.data; }
+      allow read: if family();
+      allow create: if (parent() || (kid() != '' && new().kid == kid()))
+        && id == new().week + '_' + new().kid
+        && new().keys().hasOnly(['kid', 'week', 'slices', 'at'])
+        && new().at == request.time
+        && wheel().on == true && new().slices == wheel().slices
+        && get(/databases/$(database)/documents/weeks/$(new().week)).data.approved[new().kid].full == true;
+      // Giving away a chore: once, one of their own, for a later week.
+      allow update: if kid() != '' && resource.data.kid == kid()
+        && new().diff(resource.data).affectedKeys().hasOnly(['gift'])
+        && resource.data.get('gift', null) == null
+        && new().gift.keys().hasOnly(['week', 'key', 'to'])
+        && new().gift.to in ['k0', 'k1', 'k2', 'mom', 'dad'] && new().gift.to != kid()
+        && new().gift.week > resource.data.week
+        && new().gift.key.matches('.*_' + kid());
+      allow update, delete: if parent();
+    }
+
+    // Sunday takeovers: one kid offers, only the chore's owner says yes or no.
+    match /offers/{id} {
+      function new() { return request.resource.data; }
+      function week(w) { return get(/databases/$(database)/documents/weeks/$(w)).data.get('approved', {}); }
+      function open(w, a, b) { return !exists(/databases/$(database)/documents/weeks/$(w)) || (week(w).get(a, null) == null && week(w).get(b, null) == null); }
+      function monday(w) { return timestamp.date(int(w.split('-')[0]), int(w.split('-')[1]), int(w.split('-')[2])); }
+      // Sunday anywhere in the United States. The clock used here is 4 to 10 hours ahead, and the site itself goes by the phone's own day.
+      function sunday(w) { return request.time >= monday(w) + duration.value(148, 'h') && request.time < monday(w) + duration.value(178, 'h'); }
+      function gone(w, owner, k) {
+        let path = /databases/$(database)/documents/offers/$(w + '_' + k);
+        return exists(path) && get(path).data.owner == owner && get(path).data.state == 'yes';
+      }
+      function offer() {
+        return kid() != '' && new().helper == kid() && id == new().week + '_' + kid()
+          && new().keys().hasOnly(['week', 'helper', 'owner', 'key', 'name', 'state', 'at'])
+          && new().owner in ['k0', 'k1', 'k2'] && new().owner != kid() && new().state == 'asked'
+          && new().key.matches('.*_' + new().owner)
+          && sunday(new().week) && open(new().week, kid(), new().owner);
+      }
+      allow read: if family();
+      allow write: if parent();
+      allow create: if offer();
+      allow update: if resource.data.state == 'no' && offer();
+      allow update: if kid() != '' && resource.data.owner == kid() && resource.data.state == 'asked'
+        && new().diff(resource.data).affectedKeys().hasOnly(['state']) && new().state in ['yes', 'no']
+        && (new().state == 'no' || (open(resource.data.week, kid(), resource.data.helper)
+          && !gone(resource.data.week, kid(), 'k0') && !gone(resource.data.week, kid(), 'k1') && !gone(resource.data.week, kid(), 'k2')));
+      allow delete: if kid() != '' && resource.data.helper == kid() && resource.data.state == 'asked';
+    }
+
+    // Asking for something on the calendar. A kid can ask only as themselves and take it back while
+    // it waits. Only a parent answers, once, and a yes has to come with the event itself.
+    match /requests/{id} {
+      function new() { return request.resource.data; }
+      function hour(t) { return t is string && t.matches('^([0-2][0-9]:[0-5][0-9])?$'); }
+      allow read: if family();
+      allow create: if kid() != '' && new().kid == kid() && id.matches('^' + kid() + '_[a-z0-9]{8,24}$')
+        && new().keys().hasOnly(['kid', 'title', 'kids', 'date', 'time', 'end', 'place', 'state', 'at'])
+        && new().title is string && new().title.size() > 0 && new().title.size() <= 80
+        && new().place is string && new().place.size() <= 120
+        && new().date is string && new().date.matches('^20[0-9]{2}-[01][0-9]-[0-3][0-9]$') && hour(new().time) && hour(new().end)
+        && new().kids is list && new().kids.hasOnly(['k0', 'k1', 'k2']) && new().state == 'asked' && new().at is number
+        && !exists(/databases/$(database)/documents/events/$(id));
+      allow update: if parent() && resource.data.state == 'asked'
+        && new().diff(resource.data).affectedKeys().hasOnly(['state', 'by', 'said', 'changed'])
+        && (new().state == 'no' || (new().state == 'yes' && existsAfter(/databases/$(database)/documents/events/$(id))));
+      allow delete: if (kid() != '' && resource.data.kid == kid() && resource.data.state == 'asked') || (parent() && resource.data.state != 'asked');
+    }
+
+    // Phones and tablets that asked for alerts. Each person adds and removes only their own.
+    match /devices/{id} {
+      allow read: if family();
+      allow write: if parent();
+      allow create, update: if kid() != '' && request.resource.data.who == kid() && id.matches(kid() + '_.*');
+      allow delete: if kid() != '' && resource.data.who == kid();
+    }
+
+    // A parent's own pictures for the sweepstakes page
+    match /photos/{id} { allow read: if family(); allow write: if parent(); }
+
+    // Knowledge. The questions and their answers sit apart. A kid can read a question only once the
+    // clock on it has started, and its answer only after giving their own, once. Which kid has had
+    // which question is noted in /seen, so none comes up twice.
+    function quiz(id) { return get(/databases/$(database)/documents/quizzes/$(id)).data; }
+    function key(qid) { return get(/databases/$(database)/documents/answers/$(qid)).data.a; }
+    match /questions/{q} {
+      allow read, write: if parent();
+      allow get: if kid() != '' && exists(/databases/$(database)/documents/seen/$(kid() + '_' + q));
+    }
+    match /answers/{q} {
+      allow read, write: if parent();
+      allow get: if kid() != '' && quiz(get(/databases/$(database)/documents/seen/$(kid() + '_' + q)).data.spin).get('pick', null) != null;
+    }
+    match /seen/{id} {
+      allow read, write: if parent();
+      allow create: if kid() != '' && request.resource.data.keys().hasOnly(['spin'])
+        && id == kid() + '_' + getAfter(/databases/$(database)/documents/quizzes/$(request.resource.data.spin)).data.qid
+        && !exists(/databases/$(database)/documents/quizzes/$(request.resource.data.spin));
+    }
+    match /quizzes/{id} {
+      function new() { return request.resource.data; }
+      function set() { return get(/databases/$(database)/documents/config/quiz).data; }
+      function only(k) { return new().diff(resource.data).affectedKeys().hasOnly([k]) && resource.data.get(k, null) == null; }
+      allow read: if family();
+      allow write: if parent();
+      allow create: if kid() != '' && new().kid == kid()
+        && new().keys().hasOnly(['kid', 'qid', 'opened', 'money', 'entries'])
+        && new().opened == request.time
+        && get(/databases/$(database)/documents/spins/$(id)).data.kid == kid()
+        && new().qid in set().ids && new().money == set().money && new().entries == set().entries
+        && !exists(/databases/$(database)/documents/seen/$(kid() + '_' + new().qid))
+        && getAfter(/databases/$(database)/documents/seen/$(kid() + '_' + new().qid)).data.spin == id;
+      // One answer, within 30 seconds and a little for a slow connection. -1 is no answer.
+      allow update: if kid() != '' && resource.data.kid == kid() && only('pick') && new().pick is int
+        && (new().pick == -1 || (new().pick >= 0 && request.time < resource.data.opened + duration.value(40, 's')));
+      allow update: if kid() != '' && resource.data.kid == kid() && only('right') && resource.data.get('pick', null) != null
+        && new().right == (resource.data.pick == key(resource.data.qid));
+      allow update: if kid() != '' && resource.data.kid == kid() && only('choice') && resource.data.get('right', false) == true
+        && new().choice in ['money', 'entries'];
+    }
+  }
+}

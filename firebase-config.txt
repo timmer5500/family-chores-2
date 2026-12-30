@@ -1,0 +1,1 @@
+Replace this whole line with the settings Firebase shows for the web app.
